@@ -157,3 +157,114 @@ def test_live_server_persistence_and_confirm_guards():
             out, _ = proc.communicate()
         if os.environ.get("MARINE_LIVE_DEBUG"):
             print(out)
+
+
+def _start_server(port: int, db_path: str) -> subprocess.Popen:
+    env = dict(os.environ)
+    env["MARINE_DB_PATH"] = db_path
+    extra = os.environ.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = "/workspace" + (os.pathsep + extra if extra else "")
+    return subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "app.main:app",
+         "--host", "127.0.0.1", "--port", str(port)],
+        cwd="/workspace", env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+
+
+def _stop_server(proc: subprocess.Popen) -> str:
+    proc.terminate()
+    try:
+        out, _ = proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, _ = proc.communicate()
+    if os.environ.get("MARINE_LIVE_DEBUG"):
+        print(out)
+    return out
+
+
+def test_live_concurrent_shoreline_generation_publishes_once():
+    """并发生成同一档岸线：只发布一份；生成期间原图照常换报。"""
+    import threading
+
+    tmp = tempfile.mkdtemp(prefix="marine-live-shore-")
+    db_path = os.path.join(tmp, "live.db")
+    port = _free_port()
+    proc = _start_server(port, db_path)
+    try:
+        _wait_ready(port, proc)
+
+        # 8x6 演示图：斜角相遇 + 横贯河流（4 条线、24 段）
+        demo = [
+            L, L, L, L, L, L, L, L,
+            L, W, L, L, L, L, L, L,
+            L, L, W, L, L, L, L, L,
+            L, L, L, L, L, L, L, L,
+            W, W, W, W, W, W, W, W,
+            L, L, L, L, L, L, L, L,
+        ]
+        for kind in ("base", "target"):
+            s, _ = _call(port, "POST", "/maps",
+                         {"kind": kind, "width": 8, "height": 6, "cells": demo})
+            assert s == 201
+        s, trial = _call(port, "POST", "/trials", {"offsets": [{"dx": 0, "dy": 0}]})
+        assert s == 201
+        s, archived = _call(port, "POST", f"/trials/{trial['trial_id']}/confirm")
+        assert s == 200
+        archive_id = archived["archive_id"]
+
+        # 8 个线程同时请求生成同一档岸线
+        barrier = threading.Barrier(8)
+        results: list = []
+        lock = threading.Lock()
+
+        def worker():
+            barrier.wait(timeout=10)
+            status, body = _call(port, "POST", f"/archives/{archive_id}/shorelines")
+            with lock:
+                results.append((status, body))
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        # 并发生成期间，原图照常换报
+        s, _ = _call(port, "POST", "/maps",
+                     {"kind": "base", "width": 2, "height": 2,
+                      "cells": [W, W, W, W]})
+        assert s == 201, "生成期间换报原图失败"
+        for t in threads:
+            t.join(timeout=60)
+        assert len(results) == 8
+
+        # 恰好一个 201（本次创建），其余 200（已发布），且返回同一份结果
+        statuses = sorted(st for st, _ in results)
+        assert statuses == [200] * 7 + [201], statuses
+        bodies = {json.dumps(b, sort_keys=True) for _, b in results}
+        assert len(bodies) == 1
+        summary = results[0][1]
+        assert summary["line_count"] == 4 and summary["segment_count"] == 24
+
+        # 发布后整幅读取：24 段，(line_id, seq) 无重复
+        s, full = _call(port, "GET", f"/archives/{archive_id}/shorelines")
+        assert s == 200
+        keys = [(sg["line_id"], sg["seq"]) for sg in full["segments"]]
+        assert len(keys) == 24 and len(set(keys)) == 24
+
+        # 分 4 窗取回，合并后与整幅一致
+        merged = []
+        for row0 in (0, 3):
+            for col0 in (0, 4):
+                s, win = _call(
+                    port, "GET", f"/archives/{archive_id}/shorelines/window"
+                    f"?row0={row0}&col0={col0}&rows=3&cols=4")
+                assert s == 200
+                merged.extend(win["segments"])
+        merged.sort(key=lambda sg: (sg["line_id"], sg["seq"]))
+        assert merged == full["segments"]
+
+        # 换报后再查，岸线仍是已发布的那份（不受换报影响）
+        s, full2 = _call(port, "GET", f"/archives/{archive_id}/shorelines")
+        assert s == 200 and full2["segment_count"] == 24
+    finally:
+        _stop_server(proc)

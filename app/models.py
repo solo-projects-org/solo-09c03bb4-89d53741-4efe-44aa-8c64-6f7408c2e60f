@@ -1,7 +1,7 @@
 """Pydantic 请求/响应模型。"""
 from __future__ import annotations
 
-from typing import List, Literal, Optional
+from typing import List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -116,3 +116,75 @@ class ArchiveOut(BaseModel):
 
 class ErrorOut(BaseModel):
     detail: str
+
+
+# ---------------- 岸线 ----------------
+
+#: 格点坐标 [x, y]，x∈0..width、y∈0..height
+Point = Tuple[int, int]
+#: 格坐标 [x, y]，x∈0..width-1、y∈0..height-1
+CellPoint = Tuple[int, int]
+
+
+class ShorelineSetOut(BaseModel):
+    """一档入仓图的岸线发布汇总（POST 生成/查询响应头信息）。"""
+
+    archive_id: int
+    width: int
+    height: int
+    line_count: int
+    segment_count: int
+    created_at: str
+
+
+class ShorelineSegmentOut(BaseModel):
+    """一段岸线格边：两个端点、全图岸线编号、线上序号、所属水格。"""
+
+    line_id: int = Field(description="全图岸线编号（0 起，整幅统一编排）")
+    seq: int = Field(description="该格边在线上的序号（0 起，沿线方向递增）")
+    start: Point = Field(description="起点格点 [x, y]")
+    end: Point = Field(description="终点格点 [x, y]；下一段的 start 即本段的 end")
+    water_cell: CellPoint = Field(description="相邻水格 [x, y]，决定该格边归哪个行列窗口")
+
+
+class ShorelineLineOut(BaseModel):
+    """一条岸线的汇总（整幅读取时随附）。"""
+
+    line_id: int
+    segment_count: int
+    closed: bool = Field(description="是否闭合环（首尾相接）")
+
+
+class ShorelineFullOut(BaseModel):
+    """整幅岸线：线汇总 + 全部格边（按 line_id、seq 升序）。"""
+
+    archive_id: int
+    width: int
+    height: int
+    line_count: int
+    segment_count: int
+    created_at: str
+    lines: List[ShorelineLineOut]
+    segments: List[ShorelineSegmentOut]
+
+
+class WindowSpec(BaseModel):
+    """行列窗口（格坐标，前闭后开）：行 [row0, row0+rows)、列 [col0, col0+cols)。"""
+
+    row0: int
+    col0: int
+    rows: int
+    cols: int
+
+
+class ShorelineWindowOut(BaseModel):
+    """一个行列窗口内的岸线格边（按 line_id、seq 升序）。
+
+    格边按相邻水格归属窗口，窗口互不重叠；把整幅切成互不重叠的窗口分别
+    取回后，按 (line_id, seq) 排序合并即与整幅读取完全一致。
+    """
+
+    archive_id: int
+    window: WindowSpec
+    segment_count: int
+    segments: List[ShorelineSegmentOut]

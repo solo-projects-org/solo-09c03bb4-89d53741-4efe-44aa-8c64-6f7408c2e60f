@@ -11,6 +11,9 @@ POST   /trials/{trial_id}/confirm     确认试算结果入仓（带状态校验
 GET    /archives/latest               取最新一份入仓图（拒绝确认时仍可取上一份）
 GET    /archives/{archive_id}         按编号取入仓图
 GET    /archives                      列入仓图流水
+POST   /archives/{archive_id}/shorelines          按入仓图号生成并发布岸线（幂等；并发只发布一份）
+GET    /archives/{archive_id}/shorelines          整幅读取岸线（线汇总 + 全部格边）
+GET    /archives/{archive_id}/shorelines/window   按行列窗口读取岸线格边
 GET    /health                        健康检查
 """
 from __future__ import annotations
@@ -19,9 +22,10 @@ import sqlite3
 from contextlib import asynccontextmanager
 from typing import List
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 
 from . import database as db
+from . import shoreline
 from .models import (
     ArchiveOut,
     ConfirmOut,
@@ -29,8 +33,14 @@ from .models import (
     MapIn,
     MapOut,
     Offset,
+    ShorelineFullOut,
+    ShorelineLineOut,
+    ShorelineSegmentOut,
+    ShorelineSetOut,
+    ShorelineWindowOut,
     TrialIn,
     TrialOut,
+    WindowSpec,
 )
 from .service import Grid, run_trial
 
@@ -43,8 +53,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="港区水陆图补档服务",
-    version="1.0.0",
-    description="基于整格偏移试算的基准图补齐与入仓服务（SQLite 持久化）。",
+    version="1.1.0",
+    description="基于整格偏移试算的基准图补齐与入仓服务，含按入仓图号生成/分窗读取岸线（SQLite 持久化）。",
     lifespan=lifespan,
 )
 
@@ -247,6 +257,113 @@ def get_archive(
     if rec is None:
         raise HTTPException(status_code=404, detail=f"入仓图 {archive_id} 不存在")
     return ArchiveOut(**rec)
+
+
+# ---------------- 岸线生成与查询 ----------------
+
+@app.post("/archives/{archive_id}/shorelines", response_model=ShorelineSetOut, status_code=201)
+def post_shorelines(
+    archive_id: int,
+    response: Response,
+    conn: sqlite3.Connection = Depends(conn_dep),
+) -> ShorelineSetOut:
+    """按入仓图号生成岸线并发布（保存于原 SQLite 库）。
+
+    - 已发布：幂等返回既有结果（200），不重复生成；
+    - 并发生成同一档：archive_id 唯一约束保证只发布一份，后到请求
+      回滚后改读先完成者的结果（200）；
+    - 生成失败：不留下任何半成品，可原样重试；
+    - 生成只读入仓图快照、只写岸线表，期间原图照常换报。
+    """
+    archive = db.get_archive(conn, archive_id)
+    if archive is None:
+        raise HTTPException(status_code=404, detail=f"入仓图 {archive_id} 不存在")
+
+    existing = db.get_shoreline_set(conn, archive_id)
+    if existing is not None:
+        response.status_code = 200
+        return ShorelineSetOut(**existing)
+
+    result = shoreline.extract_shorelines(
+        archive["width"], archive["height"], archive["cells"]
+    )
+    try:
+        summary = db.insert_shoreline_set(
+            conn,
+            archive_id=archive_id,
+            width=archive["width"],
+            height=archive["height"],
+            lines=result.lines,
+        )
+        db.commit_request(conn)  # 汇总+线表+格边同一事务提交，查询只见完整发布
+    except sqlite3.IntegrityError:
+        # 并发竞争：另一请求已抢先发布同一档，回滚后读取其结果
+        conn.rollback()
+        winner = db.get_shoreline_set(conn, archive_id)
+        if winner is None:  # 防御：唯一约束冲突却只能来自同一档已发布
+            raise HTTPException(status_code=500, detail="岸线发布状态异常，请重试")
+        response.status_code = 200
+        return ShorelineSetOut(**winner)
+    return ShorelineSetOut(**summary)
+
+
+@app.get("/archives/{archive_id}/shorelines", response_model=ShorelineFullOut)
+def get_shorelines(
+    archive_id: int, conn: sqlite3.Connection = Depends(conn_dep)
+) -> ShorelineFullOut:
+    """整幅读取：线汇总 + 全部格边（按 line_id、seq 升序）。"""
+    sset = db.get_shoreline_set(conn, archive_id)
+    if sset is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"入仓图 {archive_id} 尚未发布岸线，请先 POST 生成",
+        )
+    lines = db.list_shoreline_lines(conn, archive_id)
+    segments = db.list_shoreline_segments(conn, archive_id)
+    return ShorelineFullOut(
+        **sset,
+        lines=[ShorelineLineOut(**l) for l in lines],
+        segments=[ShorelineSegmentOut(**s) for s in segments],
+    )
+
+
+@app.get("/archives/{archive_id}/shorelines/window", response_model=ShorelineWindowOut)
+def get_shoreline_window(
+    archive_id: int,
+    row0: int = Query(ge=0, description="窗口起始行（格坐标，含）"),
+    col0: int = Query(ge=0, description="窗口起始列（格坐标，含）"),
+    rows: int = Query(ge=1, description="窗口行数"),
+    cols: int = Query(ge=1, description="窗口列数"),
+    conn: sqlite3.Connection = Depends(conn_dep),
+) -> ShorelineWindowOut:
+    """按行列窗口读取岸线格边。
+
+    格边按相邻水格归属窗口；只按水格行列做索引范围扫描，
+    无需读取整幅底图或全部岸线。
+    """
+    sset = db.get_shoreline_set(conn, archive_id)
+    if sset is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"入仓图 {archive_id} 尚未发布岸线，请先 POST 生成",
+        )
+    if row0 + rows > sset["height"] or col0 + cols > sset["width"]:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"窗口越界：图幅 {sset['width']}x{sset['height']}，"
+                f"窗口 row0={row0} col0={col0} rows={rows} cols={cols}"
+            ),
+        )
+    segments = db.list_shoreline_segments_window(
+        conn, archive_id, row0, col0, rows, cols
+    )
+    return ShorelineWindowOut(
+        archive_id=archive_id,
+        window=WindowSpec(row0=row0, col0=col0, rows=rows, cols=cols),
+        segment_count=len(segments),
+        segments=[ShorelineSegmentOut(**s) for s in segments],
+    )
 
 
 @app.get("/health")

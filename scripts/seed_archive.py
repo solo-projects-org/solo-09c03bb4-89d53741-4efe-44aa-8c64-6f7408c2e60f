@@ -5,7 +5,11 @@
 """
 from __future__ import annotations
 
+import os
 import sys
+
+# 直接以脚本方式运行时，把仓库根目录加入 import 路径（容器内 WORKDIR 之外同理）
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.database import get_conn, init_db, insert_archive, list_archives
 

@@ -7,6 +7,12 @@ maps     ：基准图/待校图的版本流水，每次换报新增一行（vers
 trials   ：每次试算的输入版本、候选/剩余/排除偏移与补齐结果。
 archives ：确认入仓（或脚本预置）的成图，按入仓时间追加，永不覆盖；
            因此“上一份入仓图”在任何拒绝确认的情况下照常可取。
+shoreline_sets    ：按入仓图号发布的岸线汇总，archive_id 唯一约束保证
+                    “同一档只发布一份”；与格边/线表同事务写入，查询只读
+                    已提交结果，因此只会看到完整发布的岸线。
+shoreline_lines   ：每条岸线的段数与闭合标记，(archive_id, line_id) 主键。
+shoreline_segments：岸线格边，按 (archive_id, wy, wx) 建索引——小窗查询
+                    只按水格行列做索引范围扫描，无需读取整幅底图或全部岸线。
 """
 from __future__ import annotations
 
@@ -15,7 +21,7 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 DEFAULT_DB_PATH = os.path.join("data", "marine.db")
 
@@ -120,6 +126,42 @@ CREATE TABLE IF NOT EXISTS archives (
     source         TEXT NOT NULL CHECK (source IN ('confirmation', 'seed')),
     archived_at    TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS shoreline_sets (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    archive_id    INTEGER NOT NULL UNIQUE REFERENCES archives(id),
+    width         INTEGER NOT NULL,
+    height        INTEGER NOT NULL,
+    line_count    INTEGER NOT NULL,
+    segment_count INTEGER NOT NULL,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shoreline_lines (
+    archive_id    INTEGER NOT NULL REFERENCES shoreline_sets(archive_id),
+    line_id       INTEGER NOT NULL,
+    segment_count INTEGER NOT NULL,
+    closed        INTEGER NOT NULL CHECK (closed IN (0, 1)),
+    PRIMARY KEY (archive_id, line_id)
+);
+
+CREATE TABLE IF NOT EXISTS shoreline_segments (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    archive_id INTEGER NOT NULL REFERENCES shoreline_sets(archive_id),
+    line_id    INTEGER NOT NULL,
+    seq        INTEGER NOT NULL,
+    wx         INTEGER NOT NULL,
+    wy         INTEGER NOT NULL,
+    x0         INTEGER NOT NULL,
+    y0         INTEGER NOT NULL,
+    x1         INTEGER NOT NULL,
+    y1         INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_shore_segments_window
+    ON shoreline_segments(archive_id, wy, wx);
+CREATE INDEX IF NOT EXISTS idx_shore_segments_line
+    ON shoreline_segments(archive_id, line_id, seq);
 """
 
 
@@ -317,3 +359,139 @@ def archive_exists_for_trial(conn: sqlite3.Connection, trial_id: int) -> bool:
         "SELECT 1 FROM archives WHERE trial_id = ? LIMIT 1", (trial_id,)
     ).fetchone()
     return row is not None
+
+
+# ---------------- shorelines ----------------
+
+def insert_shoreline_set(
+    conn: sqlite3.Connection,
+    archive_id: int,
+    width: int,
+    height: int,
+    lines: Sequence[Any],
+) -> Dict[str, Any]:
+    """把一档入仓图的岸线（汇总 + 线表 + 全部格边）写入当前事务。
+
+    lines 为 app.shoreline.Line 序列（下标即 line_id）。调用方负责提交。
+    若该档已发布（archive_id 唯一约束），抛 sqlite3.IntegrityError，
+    由调用方回滚后改读已发布结果——保证“同一档只发布一份”。
+    """
+    line_list = list(lines)
+    segment_count = sum(len(line.segments) for line in line_list)
+    created_at = _utcnow()
+    conn.execute(
+        "INSERT INTO shoreline_sets(archive_id, width, height, line_count, "
+        "segment_count, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (archive_id, width, height, len(line_list), segment_count, created_at),
+    )
+    conn.executemany(
+        "INSERT INTO shoreline_lines(archive_id, line_id, segment_count, closed) "
+        "VALUES (?, ?, ?, ?)",
+        [
+            (archive_id, line_id, len(line.segments), 1 if line.closed else 0)
+            for line_id, line in enumerate(line_list)
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO shoreline_segments(archive_id, line_id, seq, wx, wy, "
+        "x0, y0, x1, y1) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                archive_id,
+                line_id,
+                seq,
+                seg.water[0],
+                seg.water[1],
+                seg.start[0],
+                seg.start[1],
+                seg.end[0],
+                seg.end[1],
+            )
+            for line_id, line in enumerate(line_list)
+            for seq, seg in enumerate(line.segments)
+        ],
+    )
+    return {
+        "archive_id": archive_id,
+        "width": width,
+        "height": height,
+        "line_count": len(line_list),
+        "segment_count": segment_count,
+        "created_at": created_at,
+    }
+
+
+def get_shoreline_set(
+    conn: sqlite3.Connection, archive_id: int
+) -> Optional[Dict[str, Any]]:
+    row = conn.execute(
+        "SELECT * FROM shoreline_sets WHERE archive_id = ?", (archive_id,)
+    ).fetchone()
+    if not row:
+        return None
+    return {
+        "archive_id": row["archive_id"],
+        "width": row["width"],
+        "height": row["height"],
+        "line_count": row["line_count"],
+        "segment_count": row["segment_count"],
+        "created_at": row["created_at"],
+    }
+
+
+def list_shoreline_lines(
+    conn: sqlite3.Connection, archive_id: int
+) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT line_id, segment_count, closed FROM shoreline_lines "
+        "WHERE archive_id = ? ORDER BY line_id",
+        (archive_id,),
+    ).fetchall()
+    return [
+        {
+            "line_id": r["line_id"],
+            "segment_count": r["segment_count"],
+            "closed": bool(r["closed"]),
+        }
+        for r in rows
+    ]
+
+
+def _row_to_segment(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "line_id": row["line_id"],
+        "seq": row["seq"],
+        "start": (row["x0"], row["y0"]),
+        "end": (row["x1"], row["y1"]),
+        "water_cell": (row["wx"], row["wy"]),
+    }
+
+
+def list_shoreline_segments(
+    conn: sqlite3.Connection, archive_id: int
+) -> List[Dict[str, Any]]:
+    """整幅读取：全部格边按 (line_id, seq) 升序。"""
+    rows = conn.execute(
+        "SELECT line_id, seq, wx, wy, x0, y0, x1, y1 FROM shoreline_segments "
+        "WHERE archive_id = ? ORDER BY line_id, seq",
+        (archive_id,),
+    ).fetchall()
+    return [_row_to_segment(r) for r in rows]
+
+
+def list_shoreline_segments_window(
+    conn: sqlite3.Connection,
+    archive_id: int,
+    row0: int,
+    col0: int,
+    rows: int,
+    cols: int,
+) -> List[Dict[str, Any]]:
+    """行列窗口读取：只按水格行列做索引范围扫描，不读整幅底图或全部岸线。"""
+    found = conn.execute(
+        "SELECT line_id, seq, wx, wy, x0, y0, x1, y1 FROM shoreline_segments "
+        "WHERE archive_id = ? AND wy >= ? AND wy < ? AND wx >= ? AND wx < ? "
+        "ORDER BY line_id, seq",
+        (archive_id, row0, row0 + rows, col0, col0 + cols),
+    ).fetchall()
+    return [_row_to_segment(r) for r in found]
